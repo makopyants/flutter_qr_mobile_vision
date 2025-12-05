@@ -1,7 +1,5 @@
 import Flutter
 import UIKit
-import MLKitVision
-import MLKitBarcodeScanning
 
 public class QrMobileVisionPlugin: NSObject, FlutterPlugin {
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -44,7 +42,7 @@ public class QrMobileVisionPlugin: NSObject, FlutterPlugin {
       
       let cameraDirection = cameraDirectionInt == 0 ? QrCameraDirection.front : QrCameraDirection.back
       
-      let options = BarcodeScannerOptions(formatStrings: formatStrings)
+      let options = {}
       
       do {
         reader = try QrReader(

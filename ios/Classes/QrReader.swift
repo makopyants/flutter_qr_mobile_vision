@@ -1,57 +1,67 @@
 import Foundation
 import AVFoundation
 import Flutter
-import MLKitVision
-import MLKitBarcodeScanning
+
 import os.log
 
+protocol QrReaderResponses {
+  func surfaceReceived(buffer: CMSampleBuffer)
+  func qrReceived(code: String)
+}
 
-extension BarcodeScannerOptions {
-  convenience init(formatStrings: [String]) {
-    let formats = formatStrings.map { (format) -> BarcodeFormat? in
-      switch format  {
-      case "ALL_FORMATS":
-        return .all
-      case "AZTEC":
-        return .aztec
-      case "CODE_128":
-        return .code128
-      case "CODE_39":
-        return .code39
-      case "CODE_93":
-        return .code93
-      case "CODABAR":
-        return .codaBar
-      case "DATA_MATRIX":
-        return .dataMatrix
-      case "EAN_13":
-        return .EAN13
-      case "EAN_8":
-        return .EAN8
-      case "ITF":
-        return .ITF
-      case "PDF417":
-        return .PDF417
-      case "QR_CODE":
-        return .qrCode
-      case "UPC_A":
-        return .UPCA
-      case "UPC_E":
-        return .UPCE
-      default:
-        // ignore any unknown values
-        return nil
-      }
-    }.reduce([]) { (result, format) -> BarcodeFormat in
-      guard let format = format else {
-        return result
-      }
-      return result.union(format)
+enum QrReaderError: Error {
+  case noCamera
+}
+
+enum QrCameraDirection {
+  case front
+  case back
+}
+
+extension QrCameraDirection {
+  var cameraPosition: AVCaptureDevice.Position {
+    switch self {
+    case .front:
+      return AVCaptureDevice.Position.front
+    case .back:
+      return AVCaptureDevice.Position.back
     }
-    
-    self.init(formats: formats)
   }
 }
+
+extension UIImage {
+    func resizeCI(size:CGSize) -> UIImage? {
+        let scale = (Double)(size.width) / (Double)(self.size.width)
+        guard let image = self.ciImage else { return nil}
+            
+        let filter = CIFilter(name: "CILanczosScaleTransform")!
+        filter.setValue(image, forKey: kCIInputImageKey)
+        filter.setValue(NSNumber(value:scale), forKey: kCIInputScaleKey)
+        filter.setValue(1.0, forKey:kCIInputAspectRatioKey)
+        let outputImage = filter.value(forKey: kCIOutputImageKey) as! UIKit.CIImage
+            
+        let context = CIContext(options: [CIContextOption.useSoftwareRenderer: false])
+        guard let cgImage = context.createCGImage(outputImage, from: outputImage.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+    
+    func parseQR() -> [String] {
+        guard let image = CIImage(image: self) else {
+            return []
+        }
+
+        let detector = CIDetector(ofType: CIDetectorTypeQRCode,
+                                  context: nil,
+                                  options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+
+        let features = detector?.features(in: image) ?? []
+
+        return features.compactMap { feature in
+            return (feature as? CIQRCodeFeature)?.messageString
+        }
+    }
+}
+
 
 class OrientationHandler {
   
@@ -92,204 +102,157 @@ class OrientationHandler {
   }
 }
 
-protocol QrReaderResponses {
-  func surfaceReceived(buffer: CMSampleBuffer)
-  func qrReceived(code: String)
-}
-
-enum QrReaderError: Error {
-  case noCamera
-}
-
-enum QrCameraDirection {
-  case front
-  case back
-}
-
-extension QrCameraDirection {
-  var cameraPosition: AVCaptureDevice.Position {
-    switch self {
-    case .front:
-      return AVCaptureDevice.Position.front
-    case .back:
-      return AVCaptureDevice.Position.back
-    }
-  }
-}
-
-
-
 class QrReader: NSObject {
   let targetWidth: Int
   let targetHeight: Int
   let textureRegistry: FlutterTextureRegistry
   let isProcessing = Atomic<Bool>(false)
-  let cameraPosition :AVCaptureDevice.Position
-  
+  var captureFrame: CGRect = CGRect(x: 77, y: 296, width: 221, height: 221)
   var captureDevice: AVCaptureDevice!
   var captureSession: AVCaptureSession!
   var previewSize: CMVideoDimensions!
   var textureId: Int64!
   var pixelBuffer : CVPixelBuffer?
-  let barcodeDetector: BarcodeScanner
+  let cameraPosition = AVCaptureDevice.Position.back
   let qrCallback: (_:String) -> Void
   
-  
-  
-  init(targetWidth: Int, targetHeight: Int, direction: QrCameraDirection, textureRegistry: FlutterTextureRegistry, options: BarcodeScannerOptions, qrCallback: @escaping (_:String) -> Void) throws {
+  init(targetWidth: Int, targetHeight: Int, direction: QrCameraDirection, textureRegistry: FlutterTextureRegistry, options: Any, qrCallback: @escaping (_:String) -> Void) {
     self.targetWidth = targetWidth
     self.targetHeight = targetHeight
     self.textureRegistry = textureRegistry
     self.qrCallback = qrCallback
-    self.cameraPosition  = direction.cameraPosition
-    self.barcodeDetector = BarcodeScanner.barcodeScanner(options: options)
     
+
     
     super.init()
     
     captureSession = AVCaptureSession()
     
-    if #available(iOS 13.0, *) {
-        captureDevice = AVCaptureDevice.default(AVCaptureDevice.DeviceType.builtInTripleCamera, for: AVMediaType.video, position: cameraPosition)
-    }
-    
-    if captureDevice == nil {
-      if #available(iOS 10.0, *) {
-          captureDevice = AVCaptureDevice.default(AVCaptureDevice.DeviceType.builtInWideAngleCamera, for: AVMediaType.video, position: cameraPosition)
-      } else {
-          for device in AVCaptureDevice.devices(for: AVMediaType.video) {
-            if device.position == cameraPosition {
-              captureDevice = device
-              break
-            }
-          }
+    if #available(iOS 10.0, *) {
+      captureDevice = AVCaptureDevice.default(AVCaptureDevice.DeviceType.builtInWideAngleCamera, for: AVMediaType.video, position: cameraPosition)
+    } else {
+      for device in AVCaptureDevice.devices(for: AVMediaType.video) {
+        if device.position == cameraPosition {
+          captureDevice = device
+          break
+        }
       }
     }
     
     if captureDevice == nil {
       captureDevice = AVCaptureDevice.default(for: AVMediaType.video)
-      
-      guard captureDevice != nil else {
-        throw QrReaderError.noCamera
-      }
     }
     
-    let input = try AVCaptureDeviceInput.init(device: captureDevice)
-    previewSize = CMVideoFormatDescriptionGetDimensions(captureDevice.activeFormat.formatDescription)
+    if (captureDevice == nil) {
+        return
+    }
     
-    let output = AVCaptureVideoDataOutput()
-    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-    output.alwaysDiscardsLateVideoFrames = true
-    
-    let queue = DispatchQueue.global(qos: DispatchQoS.QoSClass.default)
-    output.setSampleBufferDelegate(self, queue: queue)
-    
-    captureSession.addInput(input)
-    captureSession.addOutput(output)
-  }
-  
-  
-  func toggleTorch(on: Bool) {
-    guard
-        let device = captureDevice ?? AVCaptureDevice.default(for: AVMediaType.video),
-        device.hasTorch
-    else { return }
-    
+    // catch?
     do {
-      try device.lockForConfiguration()
-      device.torchMode = on ? .on : .off
-      device.unlockForConfiguration()
-    } catch {
-      print("Torch could not be used")
+        let input = try AVCaptureDeviceInput.init(device: captureDevice)
+        previewSize = CMVideoFormatDescriptionGetDimensions(captureDevice.activeFormat.formatDescription)
+        
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.alwaysDiscardsLateVideoFrames = true
+        let connection = AVCaptureConnection(inputPorts: input.ports, output: output)
+        let queue = DispatchQueue.global(qos: DispatchQoS.QoSClass.default)
+        output.setSampleBufferDelegate(self, queue: queue)
+        
+        captureSession.addInputWithNoConnections(input)
+        captureSession.addOutputWithNoConnections(output)
+        captureSession.addConnection(connection)
     }
+    catch {
+        return
+    }
+    
   }
   
   func start() {
-    captureSession.startRunning()
-    self.textureId = textureRegistry.register(self)
+    // Register the texture on the main thread (Flutter API), then start the session on a background thread.
+    self.textureId = self.textureRegistry.register(self)
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      self.captureSession.startRunning()
+      
+    }
   }
   
   func stop() {
-    captureSession.stopRunning()
-    pixelBuffer = nil
-    textureRegistry.unregisterTexture(textureId)
-    textureId = nil
+    // Stop the session on a background thread, then unregister the texture on the main thread.
+    DispatchQueue.global(qos: .userInitiated).async {
+      self.captureSession.stopRunning()
+      // Clear the pixel buffer after stopping to avoid further frames.
+      self.pixelBuffer = nil
+      DispatchQueue.main.async {
+        if let textureId = self.textureId {
+          self.textureRegistry.unregisterTexture(textureId)
+        }
+        self.textureId = nil
+      }
+    }
+  }
+  
+  func toggleTorch(on: Bool) {
+    guard let device = captureDevice ?? AVCaptureDevice.default(for: AVMediaType.video),
+            device.hasTorch
+      else { return }
+      
+      do {
+        try device.lockForConfiguration()
+        device.torchMode = on ? .on : .off
+        device.unlockForConfiguration()
+      } catch {
+        print("Torch could not be used")
+      }
+  }
+  
+  func takePhoto() {
+    
   }
 }
 
 extension QrReader : FlutterTexture {
-  func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    if(pixelBuffer == nil){
-      return nil
+    func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
+        if(pixelBuffer == nil){
+            return nil
+        }
+        return  .passRetained(pixelBuffer!)
     }
-    return  .passRetained(pixelBuffer!)
-  }
 }
 
 extension QrReader: AVCaptureVideoDataOutputSampleBufferDelegate {
-  func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
     // runs on dispatch queue
     
-    pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)!
-    textureRegistry.textureFrameAvailable(self.textureId)
-    
-    guard !isProcessing.swap(true) else {
-      return
-    }
-    
-    let image = VisionImage(buffer: sampleBuffer)
-    image.orientation = imageOrientation(
-      deviceOrientation: UIDevice.current.orientation,
-      defaultOrientation: .portrait
-    )
-    
-    DispatchQueue.global(qos: DispatchQoS.QoSClass.utility).async {
-      self.barcodeDetector.process(image) { features, error in
-        self.isProcessing.value = false
+        pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)!
+        textureRegistry.textureFrameAvailable(self.textureId)
         
-        guard error == nil else {
-          if #available(iOS 10.0, *) {
-            os_log("Error decoding barcode %@", error!.localizedDescription)
-          } else {
-            // Fallback on earlier versions
-            NSLog("Error decoding barcode %@", error!.localizedDescription)
-          }
+        guard !isProcessing.swap(true) else {
           return
         }
-        
-        guard let features = features, !features.isEmpty else {
-          return
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
         }
-        
-        for feature in features {
-          if let value = feature.rawValue {
-            self.qrCallback(value)
-          }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let imgRect = ciImage.extent
+        let cropRect = CGRect(
+            x: imgRect.width * 0.2 ,
+            y: imgRect.height * 0.2,
+            width: imgRect.width * 0.6,
+            height: imgRect.height * 0.6
+        )
+        let crop = ciImage.cropped(to:cropRect)
+        let img = UIImage(ciImage: crop).resizeCI(size: cropRect.size)
+        DispatchQueue.global(qos: DispatchQoS.QoSClass.utility).async {
+            if let qrs = img?.parseQR() {
+                self.isProcessing.value = false
+                print(qrs)
+                for qr in qrs {
+                    self.qrCallback(qr)
+                }
+            }
         }
-      }
     }
-  }
-  
-  
-  
-  func imageOrientation(
-    deviceOrientation: UIDeviceOrientation,
-    defaultOrientation: UIDeviceOrientation
-  ) -> UIImage.Orientation {
-    switch deviceOrientation {
-    case .portrait:
-      return cameraPosition == .front ? .leftMirrored : .right
-    case .landscapeLeft:
-      return cameraPosition == .front ? .downMirrored : .up
-    case .portraitUpsideDown:
-      return cameraPosition == .front ? .rightMirrored : .left
-    case .landscapeRight:
-      return cameraPosition == .front ? .upMirrored : .down
-    case .faceDown, .faceUp, .unknown:
-      return .up
-    @unknown default:
-      return imageOrientation(deviceOrientation: defaultOrientation, defaultOrientation: .portrait)
-    }
-  }
-  
 }
